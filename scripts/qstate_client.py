@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import re
 import time
 from http.client import HTTPException
@@ -52,7 +53,10 @@ def _safe_read(url: str) -> dict:
     try:
         data = _get(url, 10)
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, TimeoutError, HTTPException):
+    except (OSError, ValueError, TimeoutError, HTTPException) as exc:
+        route = urllib.parse.urlsplit(url).path.split("/")[-1]
+        if route in {"health","history","market","runtime-config.json","calendar.json"}:
+            print("Q-State", route, "unavailable", getattr(exc, "code", type(exc).__name__), file=sys.stderr)
         return {}
 
 
@@ -85,6 +89,7 @@ def _pages_gateway() -> str:
     base = config.get("apiBase")
     if isinstance(base, str) and re.fullmatch(r"https://stock-truth-data\.[a-z0-9-]+\.workers\.dev", base):
         return base
+    print("Q-State Pages gateway configuration unavailable", file=sys.stderr)
     return ""
 
 
@@ -93,6 +98,7 @@ def _gateway_daily(base: str, symbol: str) -> dict:
     query = urllib.parse.urlencode({"symbol": symbol, "timeframe": "1D"})
     doc = _safe_read(base + "/v1/history?" + query)
     if doc.get("symbol") != symbol or doc.get("timeframe") != "1D":
+        print("Daily history missing or mismatched", file=sys.stderr)
         return {}
     calendar = _safe_read(PAGES + "/data/calendar.json").get("sessions")
     if not isinstance(calendar, dict):
@@ -101,6 +107,7 @@ def _gateway_daily(base: str, symbol: str) -> dict:
         now = time.time()
         dates = sorted(k for k, v in calendar.items() if v[1] + 900 <= now)
         if len(dates) < 80 or now - calendar[dates[-1]][1] > 6*86400:
+            print("Exchange calendar missing recent dates", file=sys.stderr)
             return {}
         payload = doc["payload"]
         if doc.get("format") == "massive" and payload["ticker"] == symbol:
@@ -123,10 +130,14 @@ def _gateway_daily(base: str, symbol: str) -> dict:
             bars.append(dict(ts=start, end_ts=end, date=day, open=o, high=h, low=low, close=c,
                              volume=v, complete=True))
         if [b["date"] for b in bars[-80:]] != dates[-80:]:
+            print("Daily history gap. Bars", len(bars), "latest", bars[-1]["date"] if bars else None,
+                  "expected", dates[-1], file=sys.stderr)
             return {}
+        # Fit the bar validation window to sessions fully covered by the calendar.
         return {"symbol": symbol, "requested_timeframe": "1D",
                 "primary": {"bars": bars, "status": "COMPLETED BAR", "provider": doc["provider"]}}
-    except (AttributeError, KeyError, IndexError, OSError, OverflowError, ValueError, TypeError):
+    except (AttributeError, KeyError, IndexError, OSError, OverflowError, ValueError, TypeError) as exc:
+        print("Cannot normalize daily history", type(exc).__name__, file=sys.stderr)
         return {}
 
 
@@ -147,6 +158,7 @@ def _current_series(symbol: str, timeframe: str):
                 data = _gateway_daily(gateway, symbol)
                 if usable_frame(data, symbol, timeframe, time.time()):
                     return alt, data, gateway
+                print("Gateway did not supply a usable daily series", file=sys.stderr)
     return {"status": "UNAVAILABLE"}, {}, configured
 
 
