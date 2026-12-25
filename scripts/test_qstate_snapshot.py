@@ -51,10 +51,12 @@ class SnapshotTests(unittest.TestCase):
                 return {"sessions":sessions}
             if url.startswith(base + "/v1/history?"):
                 return dict(symbol="ABC",timeframe="1D",format="massive",provider="example",
-                            payload=dict(ticker="ABC",results=values))
+                            payload=dict(ticker="ABC",results=list(reversed(values))))
             raise OSError("down")
         with patch.object(client, "_get", read):
-            self.assertEqual(client.canonical_snapshot("ABC")["status"], "API_SERIES")
+            result = client.canonical_snapshot("ABC")
+            self.assertEqual(result["status"], "API_SERIES")
+            self.assertEqual(result["last_bar_end"], times[-1]+75000)
             values.pop()
             self.assertEqual(client.canonical_snapshot("ABC")["status"], "UNAVAILABLE")
             self.assertEqual(client.canonical_snapshot("ABC","15M")["status"], "UNAVAILABLE")

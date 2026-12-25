@@ -129,11 +129,13 @@ def _gateway_daily(base: str, symbol: str) -> dict:
             start, end = calendar[day][:2]
             bars.append(dict(ts=start, end_ts=end, date=day, open=o, high=h, low=low, close=c,
                              volume=v, complete=True))
+        # The Massive request uses sort=desc. Validate in ascending session order,
+        # matching the Q-State terminal. Duplicate or missing sessions still fail.
+        bars.sort(key=lambda bar: bar["ts"])
         if [b["date"] for b in bars[-80:]] != dates[-80:]:
             print("Daily history gap. Bars", len(bars), "latest", bars[-1]["date"] if bars else None,
                   "expected", dates[-1], file=sys.stderr)
             return {}
-        # Fit the bar validation window to sessions fully covered by the calendar.
         return {"symbol": symbol, "requested_timeframe": "1D",
                 "primary": {"bars": bars, "status": "COMPLETED BAR", "provider": doc["provider"]}}
     except (AttributeError, KeyError, IndexError, OSError, OverflowError, ValueError, TypeError) as exc:
