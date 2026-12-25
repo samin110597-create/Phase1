@@ -35,6 +35,30 @@ class SnapshotTests(unittest.TestCase):
             with patch.dict(self.bars[-1], change):
                 self.assertIsNone(self.snapshot()["market"]["primary"])
 
+    def test_gateway_when_primary_offline(self):
+        import time
+        today = int(time.time() // 86400)*86400
+        times = [today - n*86400 for n in range(81, 0, -1)]
+        sessions = {time.strftime("%Y-%m-%d",time.gmtime(t)):[t+50000,t+75000] for t in times}
+        values = [dict(t=t*1000,o=10,h=11,l=9,c=10,v=5) for t in times]
+        base = "https://stock-truth-data.example.workers.dev"
+        def read(url, timeout):
+            if url.endswith("runtime-config.json"):
+                return {"apiBase": base}
+            if url == base + "/health":
+                return {"status":"OK","service":"stock-truth-data"}
+            if url.endswith("calendar.json"):
+                return {"sessions":sessions}
+            if url.startswith(base + "/v1/history?"):
+                return dict(symbol="ABC",timeframe="1D",format="massive",provider="example",
+                            payload=dict(ticker="ABC",results=values))
+            raise OSError("down")
+        with patch.object(client, "_get", read):
+            self.assertEqual(client.canonical_snapshot("ABC")["status"], "API_SERIES")
+            values.pop()
+            self.assertEqual(client.canonical_snapshot("ABC")["status"], "UNAVAILABLE")
+            self.assertEqual(client.canonical_snapshot("ABC","15M")["status"], "UNAVAILABLE")
+
     def test_api_path(self):
         def read(url, timeout):
             if "/v1/quote?" in url:

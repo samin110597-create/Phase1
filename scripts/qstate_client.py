@@ -80,8 +80,78 @@ def usable_frame(data: dict, symbol: str, timeframe: str, now: float) -> bool:
     return True
 
 
-def _read_quote(symbol: str, now: float, saved: dict) -> dict:
-    url = api_base() + "/v1/quote?" + urllib.parse.urlencode({"symbol": symbol})
+def _pages_gateway() -> str:
+    config = _safe_read(PAGES + "/quant/runtime-config.json")
+    base = config.get("apiBase")
+    if isinstance(base, str) and re.fullmatch(r"https://stock-truth-data\.[a-z0-9-]+\.workers\.dev", base):
+        return base
+    return ""
+
+
+def _gateway_daily(base: str, symbol: str) -> dict:
+    """Normalize the Q-State terminal's own second gateway and session calendar."""
+    query = urllib.parse.urlencode({"symbol": symbol, "timeframe": "1D"})
+    doc = _safe_read(base + "/v1/history?" + query)
+    if doc.get("symbol") != symbol or doc.get("timeframe") != "1D":
+        return {}
+    calendar = _safe_read(PAGES + "/data/calendar.json").get("sessions")
+    if not isinstance(calendar, dict):
+        return {}
+    try:
+        now = time.time()
+        dates = sorted(k for k, v in calendar.items() if v[1] + 900 <= now)
+        if len(dates) < 80 or now - calendar[dates[-1]][1] > 6*86400:
+            return {}
+        payload = doc["payload"]
+        if doc.get("format") == "massive" and payload["ticker"] == symbol:
+            values = [(b["t"]/1000, b["o"], b["h"], b["l"], b["c"], b.get("v"))
+                      for b in payload["results"]]
+        elif doc.get("format") == "yahoo":
+            result = payload["chart"]["result"][0]
+            if result["meta"]["symbol"].upper() != symbol or result["meta"]["currency"] != "USD":
+                return {}
+            q = result["indicators"]["quote"][0]
+            values = zip(result["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])
+        else:
+            return {}
+        bars = []
+        for ts, o, h, low, c, v in values:
+            day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+            if day not in calendar or day > dates[-1]:
+                continue
+            start, end = calendar[day][:2]
+            bars.append(dict(ts=start, end_ts=end, date=day, open=o, high=h, low=low, close=c,
+                             volume=v, complete=True))
+        if [b["date"] for b in bars[-80:]] != dates[-80:]:
+            return {}
+        return {"symbol": symbol, "requested_timeframe": "1D",
+                "primary": {"bars": bars, "status": "COMPLETED BAR", "provider": doc["provider"]}}
+    except (AttributeError, KeyError, IndexError, OSError, OverflowError, ValueError, TypeError):
+        return {}
+
+
+def _current_series(symbol: str, timeframe: str):
+    configured = api_base()
+    h = _safe_read(configured + "/health")
+    query = urllib.parse.urlencode({"symbol": symbol, "timeframe": timeframe})
+    if h.get("status") == "OK" and h.get("service") != "stock-truth-data":
+        data = _safe_read(configured + "/v1/market?" + query)
+        if usable_frame(data, symbol, timeframe, time.time()):
+            return h, data, configured
+    # Only the daily interval has a matching adapter here. Do not substitute timeframes.
+    if timeframe == "1D" and re.fullmatch(r"[A-Z]{1,6}", symbol):
+        gateway = configured if h.get("service") == "stock-truth-data" else _pages_gateway()
+        if gateway:
+            alt = _safe_read(gateway + "/health")
+            if alt.get("status") == "OK" and alt.get("service") == "stock-truth-data":
+                data = _gateway_daily(gateway, symbol)
+                if usable_frame(data, symbol, timeframe, time.time()):
+                    return alt, data, gateway
+    return {"status": "UNAVAILABLE"}, {}, configured
+
+
+def _read_quote(symbol: str, now: float, saved: dict, base: str) -> dict:
+    url = base + "/v1/quote?" + urllib.parse.urlencode({"symbol": symbol})
     choices = []
     for source, item in (("Q-State API", _safe_read(url)), ("Q-State saved", saved.get("quote"))):
         # Some published snapshots identify the instrument only on the envelope.
@@ -106,9 +176,7 @@ def canonical_snapshot(symbol: str, timeframe: str = "1D") -> dict:
     symbol, timeframe = symbol.strip().upper(), timeframe.strip().upper()
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9.^=-]{0,19}", symbol) or timeframe not in {"15M", "1H", "4H", "1D"}:
         raise ValueError("Invalid ticker or timeframe")
-    h = _safe_read(api_base() + "/health")
-    query = urllib.parse.urlencode({"symbol": symbol, "timeframe": timeframe})
-    raw = _safe_read(api_base() + "/v1/market?" + query) if h.get("status") == "OK" else {}
+    h, raw, base = _current_series(symbol, timeframe)
     saved = {}
     origin = "Q-State Unified API"
     if not usable_frame(raw, symbol, timeframe, time.time()):
@@ -119,7 +187,7 @@ def canonical_snapshot(symbol: str, timeframe: str = "1D") -> dict:
         frames = saved.get("timeframes")
         frame = frames.get(timeframe) if isinstance(frames, dict) else None
         raw = {"symbol": symbol, "requested_timeframe": timeframe, "primary": frame}
-    quote = _read_quote(symbol, time.time(), saved)
+    quote = _read_quote(symbol, time.time(), saved, base)
     now = time.time()
     usable = usable_frame(raw, symbol, timeframe, now)
     archived = origin == "Q-State saved research"
@@ -133,7 +201,7 @@ def canonical_snapshot(symbol: str, timeframe: str = "1D") -> dict:
         "health": h or {"status": "UNAVAILABLE"},
         "market": raw, "reference_quote": quote,
         "last_bar_end": raw["primary"]["bars"][-1]["end_ts"] if usable else None,
-        "research": research(symbol) if h.get("status") == "OK" else {"status": "UNAVAILABLE"},
+        "research": research(symbol) if h.get("status") == "OK" and h.get("service") != "stock-truth-data" else {"status": "UNAVAILABLE"},
         "production_weight": 0,
         "policy": "Research only. Preserve timestamps. Never feed the reference quote into historical model inputs.",
     }
@@ -147,8 +215,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.smoke:
-        h = health()
-        m = market(args.symbol, args.timeframe)
+        h, m, _ = _current_series(args.symbol.strip().upper(), args.timeframe.strip().upper())
         bars = ((m.get("primary") or {}).get("bars") or [])
         if h.get("status") != "OK" or len(bars) < 80:
             raise SystemExit("Q-State canonical source smoke check failed")
